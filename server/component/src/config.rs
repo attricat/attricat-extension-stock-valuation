@@ -33,6 +33,12 @@ fn reverses() -> Option<String> {
 fn unit_price() -> String {
     "unit_price_net".into()
 }
+fn document() -> String {
+    "document".into()
+}
+fn status() -> String {
+    "status".into()
+}
 fn production_order() -> String {
     "production_order".into()
 }
@@ -100,6 +106,12 @@ pub struct Receipt {
     pub exchange_rate: Option<String>,
     #[serde(default = "reverses")]
     pub reverses: Option<String>,
+    /// On correction lines: the receipt line a line corrects. A decrease
+    /// leaves at that line's unit cost, an increase comes in at this line's
+    /// price or the corrected line's, and a price on a posted correction
+    /// line replaces the corrected line's price.
+    pub corrects: Option<String>,
+    pub document: Option<Document>,
     #[serde(default = "stock_item")]
     pub stock_item: String,
     #[serde(default = "unit_cost")]
@@ -115,12 +127,44 @@ pub struct Issue {
     pub blueprint: String,
     #[serde(default = "reverses")]
     pub reverses: Option<String>,
+    /// On correction lines: the issue line a line corrects. A decrease
+    /// comes back at that line's unit cost; an increase leaves at the
+    /// average.
+    pub corrects: Option<String>,
+    pub document: Option<Document>,
     #[serde(default = "stock_item")]
     pub stock_item: String,
     #[serde(default = "unit_cost")]
     pub unit_cost: String,
     #[serde(default = "value")]
     pub value: String,
+}
+
+/// The document a line belongs to, such as a goods receipt with several
+/// lines. A change to the document revalues its lines' stock items, so
+/// posting a correction that only changes prices, or the Recalculate
+/// valuation action on the document, values its lines.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Document {
+    pub blueprint: String,
+    /// The line's relationship to its document.
+    #[serde(default = "document")]
+    pub relationship: String,
+    /// The document's status code that makes its correction prices count;
+    /// without it, every correction line's price counts.
+    pub posted: Option<String>,
+    #[serde(default = "status")]
+    pub status: String,
+}
+
+/// A line blueprint with what valuation needs to find its document and
+/// what it corrects.
+pub struct LineLinks<'a> {
+    pub blueprint: &'a str,
+    pub document: Option<&'a Document>,
+    pub corrects: Option<&'a str>,
+    pub stock_item: &'a str,
 }
 
 /// Production orders: material lines consumed at average cost and output
@@ -238,6 +282,23 @@ impl Config {
         })
     }
 
+    /// Every receipt and issue line blueprint with its links.
+    pub fn lines(&self) -> impl Iterator<Item = LineLinks<'_>> {
+        let receipts = self.receipts.iter().map(|receipt| LineLinks {
+            blueprint: &receipt.blueprint,
+            document: receipt.document.as_ref(),
+            corrects: receipt.corrects.as_deref(),
+            stock_item: &receipt.stock_item,
+        });
+        let issues = self.issues.iter().map(|issue| LineLinks {
+            blueprint: &issue.blueprint,
+            document: issue.document.as_ref(),
+            corrects: issue.corrects.as_deref(),
+            stock_item: &issue.stock_item,
+        });
+        receipts.chain(issues)
+    }
+
     /// Where a movement record's own cost goes.
     pub fn cost_attributes(&self, blueprint: &str) -> Option<(&str, &str)> {
         Some(match self.role(blueprint)? {
@@ -275,6 +336,32 @@ mod tests {
         assert_eq!(receipt.unit_price, "unit_price_net");
         assert_eq!(receipt.reverses.as_deref(), Some("reverses"));
         assert!(config.role("inv_goods_issue").is_none());
+    }
+
+    #[test]
+    fn correction_lines_name_what_they_correct_and_their_document() {
+        let config = Config::parse(
+            r#"{"stock_item": {"blueprint": "s"},
+                "receipts": [{"blueprint": "pz_line", "reverses": null,
+                              "document": {"blueprint": "pz"}},
+                             {"blueprint": "pzk_line", "reverses": null,
+                              "quantity": "quantity_change", "corrects": "corrected_line",
+                              "document": {"blueprint": "pzk", "posted": "posted"}}]}"#,
+        )
+        .unwrap()
+        .unwrap();
+        let Some(Role::Receipt(correction)) = config.role("pzk_line") else {
+            panic!("a receipt");
+        };
+        assert_eq!(correction.corrects.as_deref(), Some("corrected_line"));
+        let document = correction.document.as_ref().unwrap();
+        assert_eq!(
+            (document.relationship.as_str(), document.status.as_str()),
+            ("document", "status")
+        );
+        assert_eq!(document.posted.as_deref(), Some("posted"));
+        let lines: Vec<&str> = config.lines().map(|line| line.blueprint).collect();
+        assert_eq!(lines, ["pz_line", "pzk_line"]);
     }
 
     #[test]

@@ -21,7 +21,7 @@ use attricat_stock_valuation_core::{
 };
 use rust_decimal::Decimal;
 
-use crate::config::{Config, Production, Role};
+use crate::config::{Config, Document, Production, Role};
 use crate::host::{self, LedgerEntry, RecordView};
 
 /// Stock items one pass revalues at most, so a long chain of orders cannot
@@ -124,10 +124,123 @@ impl<'a> Session<'a> {
             }
             return Ok(stock_items.into_iter().collect());
         }
-        let Some(link) = config.stock_item_link(&record.blueprint) else {
+        let blueprint = record.blueprint.clone();
+        // A document: the stock items of its lines.
+        let mut stock_items = BTreeSet::new();
+        let mut document = false;
+        for line in config.lines() {
+            let Some(links) = line.document.filter(|links| links.blueprint == blueprint) else {
+                continue;
+            };
+            document = true;
+            for line_id in host::incoming(record_id, line.blueprint, &links.relationship)? {
+                stock_items.extend(self.line_stock_items(&line_id)?);
+            }
+        }
+        if document {
+            return Ok(stock_items.into_iter().collect());
+        }
+        if config.lines().any(|line| line.blueprint == blueprint) {
+            return self.line_stock_items(record_id);
+        }
+        let Some(link) = config.stock_item_link(&blueprint) else {
             return Ok(Vec::new());
         };
-        Ok(record.target(link).into_iter().collect())
+        Ok(self.record(record_id)?.target(link).into_iter().collect())
+    }
+
+    /// The stock item a receipt or issue line moves and, for a correction
+    /// line, the corrected line's: a line that only corrects a price moves
+    /// nothing and links no stock item of its own.
+    fn line_stock_items(&mut self, line_id: &str) -> Result<Vec<String>, String> {
+        let config = self.config;
+        let record = self.record(line_id)?;
+        let Some(links) = config
+            .lines()
+            .find(|line| line.blueprint == record.blueprint)
+        else {
+            return Ok(Vec::new());
+        };
+        let mut stock_items: Vec<String> = record.target(links.stock_item).into_iter().collect();
+        if let Some(corrected) = links.corrects.and_then(|code| record.target(code)) {
+            let corrected = self.record(&corrected)?;
+            if let Some(stock) = config
+                .stock_item_link(&corrected.blueprint)
+                .and_then(|link| corrected.target(link))
+                && !stock_items.contains(&stock)
+            {
+                stock_items.push(stock);
+            }
+        }
+        Ok(stock_items)
+    }
+
+    /// Whether a correction line's document is posted, so its price counts.
+    fn posted(&mut self, line_id: &str, document: Option<&Document>) -> Result<bool, String> {
+        let Some(document) = document else {
+            return Ok(true);
+        };
+        let Some(posted) = document.posted.as_deref() else {
+            return Ok(true);
+        };
+        let Some(header) = self.record(line_id)?.target(&document.relationship) else {
+            return Ok(false);
+        };
+        let context = self.context_id.clone();
+        Ok(self
+            .record(&header)?
+            .string(&document.status, context.as_deref())
+            .as_deref()
+            == Some(posted))
+    }
+
+    /// A receipt line's price per unit of its quantity: its own, replaced by
+    /// each posted correction line that corrects it with a price, in the
+    /// order they were made. A correction line that only changes the price
+    /// gets the difference in value it makes.
+    fn receipt_price(&mut self, line_id: &str) -> Result<Option<Decimal>, String> {
+        let config = self.config;
+        let scale = config.decimal_places;
+        let context = self.context_id.clone();
+        let context = context.as_deref();
+        let record = self.record(line_id)?;
+        let Some(Role::Receipt(receipt)) = config.role(&record.blueprint) else {
+            return Ok(None);
+        };
+        let mut price = record.number(&receipt.unit_price, context);
+        let quantity = record
+            .number(&receipt.quantity, context)
+            .unwrap_or_default();
+        let rate = match &receipt.exchange_rate {
+            Some(code) => record.number(code, context).unwrap_or(Decimal::ONE),
+            None => Decimal::ONE,
+        };
+        for correction in config.receipts.iter() {
+            let Some(field) = correction.corrects.as_deref() else {
+                continue;
+            };
+            for correction_id in host::incoming(line_id, &correction.blueprint, field)? {
+                if !self.posted(&correction_id, correction.document.as_ref())? {
+                    continue;
+                }
+                let line = self.record(&correction_id)?;
+                let Some(corrected) = line.number(&correction.unit_price, context) else {
+                    continue;
+                };
+                let moves = line
+                    .number(&correction.quantity, context)
+                    .is_some_and(|change| !change.is_zero());
+                if !moves {
+                    let difference = core::round(
+                        (corrected - price.unwrap_or_default()) * quantity * rate,
+                        scale,
+                    );
+                    self.result(&correction_id, &correction.value, difference);
+                }
+                price = Some(corrected);
+            }
+        }
+        Ok(price)
     }
 
     /// Revalues `stock_items` and everything that depends on them, then
@@ -245,11 +358,27 @@ impl<'a> Session<'a> {
                 if let Some(original) = reversed(record, receipt.reverses.as_deref()) {
                     Cost::Same(original)
                 } else {
-                    let quantity = record.number(&receipt.quantity, context);
-                    let price = record.number(&receipt.unit_price, context);
+                    // A correction's quantity is a signed change.
+                    let quantity = record
+                        .number(&receipt.quantity, context)
+                        .map(|quantity| quantity.abs());
+                    let own = record.number(&receipt.unit_price, context);
                     let rate = match &receipt.exchange_rate {
                         Some(code) => record.number(code, context).unwrap_or(Decimal::ONE),
                         None => Decimal::ONE,
+                    };
+                    let corrected = receipt
+                        .corrects
+                        .as_deref()
+                        .and_then(|code| record.target(code));
+                    let price = match corrected {
+                        // More received: at this line's price, or the
+                        // corrected line's.
+                        Some(original) => match own {
+                            Some(price) => Some(price),
+                            None => self.receipt_price(&original)?,
+                        },
+                        None => self.receipt_price(&entry.record_id)?,
                     };
                     match (quantity, price) {
                         (Some(quantity), Some(price)) => Cost::Value(quantity * price * rate),
@@ -265,11 +394,21 @@ impl<'a> Session<'a> {
             }
             (Some(Role::Receipt(receipt)), Direction::Out) => {
                 let record = self.record(&entry.record_id)?;
-                reversed(record, receipt.reverses.as_deref()).map_or(Cost::Average, Cost::Same)
+                match reversed(record, receipt.reverses.as_deref()) {
+                    Some(original) => Cost::Same(original),
+                    // Less received: back at what the corrected line cost.
+                    None => corrected(record, receipt.corrects.as_deref())
+                        .map_or(Cost::Average, Cost::UnitOf),
+                }
             }
             (Some(Role::Issue(issue)), Direction::In) => {
                 let record = self.record(&entry.record_id)?;
-                reversed(record, issue.reverses.as_deref()).map_or(Cost::Average, Cost::Same)
+                match reversed(record, issue.reverses.as_deref()) {
+                    Some(original) => Cost::Same(original),
+                    // Less issued: back at the cost the corrected line left at.
+                    None => corrected(record, issue.corrects.as_deref())
+                        .map_or(Cost::Average, Cost::UnitOf),
+                }
             }
             (Some(Role::Output(_)), Direction::In) => self.output_cost(&entry.record_id, amount)?,
             // Issues and consumption leave at the average, as does anything
@@ -545,6 +684,11 @@ fn flush(ordered: &mut Vec<LedgerEntry>, save: &mut Vec<LedgerEntry>, output: &s
         .partition(|entry| entry.record_blueprint == output);
     ordered.extend(others);
     ordered.extend(outputs);
+}
+
+/// The line a correction line corrects, when it is one.
+fn corrected(record: &RecordView, corrects: Option<&str>) -> Option<String> {
+    record.target(corrects?)
 }
 
 /// The original a reversal record reverses, when it is one.

@@ -54,6 +54,30 @@ configuration turns valuation off.
 }
 ```
 
+### Documents and corrections
+
+A receipt or issue entry may name the `document` its lines belong to:
+`{"blueprint": "inv_goods_receipt", "relationship": "document"}`
+(`relationship` defaults to `document`). A change to the document, such as
+posting it, revalues its lines' stock items, and **Recalculate valuation**
+works on the document.
+
+Correction lines are receipt or issue entries with `corrects`, the
+relationship to the line they correct, and usually a signed `quantity`:
+
+```json
+{"blueprint": "inv_goods_receipt_correction_line", "quantity": "quantity_change",
+ "corrects": "corrected_line", "reverses": null,
+ "document": {"blueprint": "inv_goods_receipt_correction", "posted": "posted"}}
+```
+
+| Correction | Value |
+| --- | --- |
+| Less received or issued | the corrected line's unit cost |
+| More received | this line's price, or the corrected line's, per unit of the quantity |
+| More issued | the stock item's average cost |
+| A price on a receipt correction line | replaces the corrected line's price once the correction's document has the `posted` status (`status` names the attribute, default `status`); a line that changes only the price gets the value difference |
+
 The attributes the extension writes (`value`, `unit_cost`, `average_cost`,
 `material_cost`, `production_cost`) should be `readonly: true` numbers in
 the default context. A status lock on a completed order must leave the cost

@@ -34,6 +34,11 @@ pub enum Cost {
     /// an issue returns it at the cost it left at. Unknown records fall
     /// back to the average.
     Same(String),
+    /// This movement's amount at the unit cost an earlier movement of this
+    /// history moved at, as a correction that returns part of an issue or
+    /// sends back part of a receipt. Unknown records fall back to the
+    /// average.
+    UnitOf(String),
 }
 
 /// One movement of the stock item's quantity balance, in history order.
@@ -105,6 +110,8 @@ pub fn replay(movements: &[Movement], scale: u32) -> Replay {
 pub struct Replayer {
     scale: u32,
     state: Replay,
+    /// The amount each replayed movement moved, for [`Cost::UnitOf`].
+    amounts: BTreeMap<String, Decimal>,
 }
 
 impl Replayer {
@@ -112,6 +119,7 @@ impl Replayer {
         Self {
             scale,
             state: Replay::default(),
+            amounts: BTreeMap::new(),
         }
     }
 
@@ -129,10 +137,18 @@ impl Replayer {
                 .movements
                 .get(original)
                 .map_or(Cost::Average, |valued| Cost::Value(valued.value)),
+            Cost::UnitOf(original) => {
+                match (state.movements.get(original), self.amounts.get(original)) {
+                    (Some(valued), Some(amount)) if !amount.is_zero() => {
+                        Cost::Value(valued.value * movement.amount / *amount)
+                    }
+                    _ => Cost::Average,
+                }
+            }
             cost => cost.clone(),
         };
         let value = match (&cost, movement.direction) {
-            (Cost::Same(_), _) => unreachable!("resolved above"),
+            (Cost::Same(_) | Cost::UnitOf(_), _) => unreachable!("resolved above"),
             (Cost::Value(value), _) => round(*value, scale),
             (Cost::Average, Direction::In) => round(
                 movement.amount * state.value / nonzero(state.quantity),
@@ -169,6 +185,8 @@ impl Replayer {
         state
             .movements
             .insert(movement.record_id.clone(), valued.clone());
+        self.amounts
+            .insert(movement.record_id.clone(), movement.amount);
         valued
     }
 
@@ -361,6 +379,43 @@ mod tests {
         // 6 left at 5.00 (30), 10 in at 8.00 (110 in all), 4 back at 5.00.
         assert_eq!(later.quantity, d("20"));
         assert_eq!(later.value, d("130"));
+    }
+
+    #[test]
+    fn a_correction_moves_part_of_a_movement_at_its_unit_cost() {
+        let correct = |id: &str, amount: &str, direction, original: &str| Movement {
+            record_id: id.into(),
+            amount: d(amount),
+            direction,
+            cost: Cost::UnitOf(original.into()),
+        };
+        let replayed = replay(
+            &[
+                receipt("pz1", "10", "30"),
+                receipt("pz2", "10", "50"),
+                // Part of the first receipt goes back to the supplier at 3.
+                correct("pzk", "4", Direction::Out, "pz1"),
+                Movement {
+                    record_id: "wz".into(),
+                    amount: d("6"),
+                    direction: Direction::Out,
+                    cost: Cost::Average,
+                },
+                // Part of the issue comes back at the cost it left at.
+                correct("wzk", "2", Direction::In, "wz"),
+                // An unknown original falls back to the average.
+                correct("lost", "1", Direction::Out, "missing"),
+            ],
+            2,
+        );
+        assert_eq!(replayed.movements["pzk"].value, d("12"));
+        // 68 over 16 units leaves at 4.25.
+        assert_eq!(replayed.movements["wz"].value, d("25.5"));
+        assert_eq!(replayed.movements["wzk"].value, d("8.5"));
+        assert_eq!(replayed.movements["wzk"].unit_cost, d("4.25"));
+        assert_eq!(replayed.movements["lost"].value, d("4.25"));
+        assert_eq!(replayed.quantity, d("11"));
+        assert_eq!(replayed.value, d("46.75"));
     }
 
     #[test]

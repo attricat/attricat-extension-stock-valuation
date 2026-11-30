@@ -1,7 +1,7 @@
 {
   "manifest_version": 1,
   "name": "Stock Valuation",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Values stock at a moving weighted average and production output at its order's material cost.",
   "icons": {
     "48": "assets/icon-48.svg"
@@ -124,6 +124,45 @@
                 ],
                 "pattern": "^[a-z][a-z0-9_]*$",
                 "maxLength": 64
+              },
+              "corrects": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "pattern": "^[a-z][a-z0-9_]*$",
+                "maxLength": 64
+              },
+              "document": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "blueprint"
+                ],
+                "properties": {
+                  "blueprint": {
+                    "type": "string",
+                    "pattern": "^[a-z][a-z0-9_]*$",
+                    "maxLength": 64
+                  },
+                  "relationship": {
+                    "type": "string",
+                    "pattern": "^[a-z][a-z0-9_]*$",
+                    "maxLength": 64
+                  },
+                  "status": {
+                    "type": "string",
+                    "pattern": "^[a-z][a-z0-9_]*$",
+                    "maxLength": 64
+                  },
+                  "posted": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "maxLength": 64
+                  }
+                }
               }
             }
           }
@@ -165,6 +204,45 @@
                 ],
                 "pattern": "^[a-z][a-z0-9_]*$",
                 "maxLength": 64
+              },
+              "corrects": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "pattern": "^[a-z][a-z0-9_]*$",
+                "maxLength": 64
+              },
+              "document": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "blueprint"
+                ],
+                "properties": {
+                  "blueprint": {
+                    "type": "string",
+                    "pattern": "^[a-z][a-z0-9_]*$",
+                    "maxLength": 64
+                  },
+                  "relationship": {
+                    "type": "string",
+                    "pattern": "^[a-z][a-z0-9_]*$",
+                    "maxLength": 64
+                  },
+                  "status": {
+                    "type": "string",
+                    "pattern": "^[a-z][a-z0-9_]*$",
+                    "maxLength": 64
+                  },
+                  "posted": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "maxLength": 64
+                  }
+                }
               }
             }
           }
@@ -406,7 +484,8 @@
       "id": "recalculate-valuation",
       "version": 1,
       "kind": "action",
-      "outlet": "record_action", "view": "detail",
+      "outlet": "record_action",
+      "view": "detail",
       "title": "Recalculate valuation",
       "invoke": {
         "command": "recalculate-action"
